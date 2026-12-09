@@ -179,6 +179,7 @@ def solve_neutral_pblock_radial_state(
         direct_potential = _direct_potential(density, r)
         updated: dict[tuple[int, int, str], np.ndarray] = {}
         residuals: dict[tuple[int, int, str], np.ndarray] = {}
+        undamped: dict[tuple[int, int, str], np.ndarray] = {}
 
         for ell in active_l:
             direct_matrix = _local_matrix(basis[ell], direct_potential, weights)
@@ -217,6 +218,7 @@ def solve_neutral_pblock_radial_state(
                         candidate[:, columns] = new_block @ (vh_align.T @ u_align.T)
                     for column, key in enumerate(targets):
                         residuals[key] = (candidate[:, column] - current[:, column]).copy()
+                        undamped[key] = candidate[:, column].copy()
                 mixed = _orthonormalize_columns((1.0 - mixing_effective) * current + mixing_effective * candidate, overlap[ell])
                 for column, key in enumerate(targets):
                     updated[key] = mixed[:, column]
@@ -226,8 +228,11 @@ def solve_neutral_pblock_radial_state(
                 math.sqrt(max(0.0, float(value @ overlap[key[1]] @ value)))
                 for key, value in residuals.items()
             )
-            history.append(({key: value.copy() for key, value in updated.items()}, residuals))
-            history = history[-6:]
+            history.append((undamped, residuals))
+            history = history[-10:]
+            damped = updated
+            current_orbitals = {key: value.copy() for key, value in orbitals.items()}
+            current_energy = energy_components()[0]
             if len(history) >= 3:
                 size = len(history)
                 gram = np.empty((size, size), dtype=float)
@@ -260,12 +265,60 @@ def solve_neutral_pblock_radial_state(
                                 block = _orthonormalize_columns(block, overlap[ell])
                                 for column, key in enumerate(targets):
                                     extrapolated[key] = block[:, column]
-                        updated = extrapolated
-                        accelerated_steps += 1
+                        # Compare actual HF energies; a proposed acceleration
+                        # never replaces the ordinary damped map blindly.
+                        orbitals.update(extrapolated)
+                        trial_energy = energy_components()[0]
+                        orbitals.update(damped)
+                        damped_energy = energy_components()[0]
+                        orbitals.update(current_orbitals)
+                        if math.isfinite(trial_energy) and trial_energy <= damped_energy:
+                            updated = extrapolated
+                            accelerated_steps += 1
+                        else:
+                            history = history[-3:]
                     else:
                         history = history[-1:]
                 except (np.linalg.LinAlgError, FloatingPointError):
+                    orbitals.update(current_orbitals)
                     history = history[-1:]
+
+            # Backstop the extrapolation with a variational line search in
+            # the original fixed-point direction, never changing the energy
+            # tolerance or the underlying Fock operator.
+            orbitals.update(updated)
+            best_energy = energy_components()[0]
+            orbitals.update(current_orbitals)
+            for fraction in (1.0, 0.5, 0.25):
+                trial = {}
+                for ell in active_l:
+                    for spin in ("alpha", "beta"):
+                        targets = sorted(key for key in occupation if key[1] == ell and key[2] == spin)
+                        if not targets:
+                            continue
+                        block = np.column_stack([
+                            current_orbitals[key] + fraction * residuals[key] for key in targets
+                        ])
+                        try:
+                            block = _orthonormalize_columns(block, overlap[ell])
+                        except FloatingPointError:
+                            break
+                        for column, key in enumerate(targets):
+                            trial[key] = block[:, column]
+                if set(trial) != set(current_orbitals):
+                    continue
+                orbitals.update(trial)
+                trial_energy = energy_components()[0]
+                orbitals.update(current_orbitals)
+                if math.isfinite(trial_energy) and trial_energy < best_energy:
+                    updated = trial
+                    best_energy = trial_energy
+                    accelerated_steps += 1
+            if best_energy > current_energy:
+                # Retain the original damped map if every trial ascends;
+                # the fixed-point residual still prevents a false pass.
+                updated = damped
+                history = history[-1:]
 
         orbitals.update(updated)
         total, _, _, _, _, _ = energy_components()
@@ -286,7 +339,8 @@ def solve_neutral_pblock_radial_state(
             f"for Z={zz}, shell={active_p_shell}; "
             f"last_energy_delta_hartree={last_energy_delta!r}, "
             f"tolerance_hartree={float(tolerance_hartree)!r}, "
-            f"mixing_effective={mixing_effective!r}, iterations={iteration}"
+            f"mixing_effective={mixing_effective!r}, iterations={iteration}, "
+            f"last_orbital_residual={last_orbital_residual!r}, accelerated_steps={accelerated_steps}"
         )
 
     total, kinetic_energy, nuclear_energy, direct_energy, exchange_energy, density = energy_components()
@@ -334,7 +388,7 @@ def solve_neutral_pblock_radial_state(
         "occupied_subspace_alignment": (
             "LEGACY_COLUMN_SIGN" if n_active <= 2 else "S_METRIC_EQUAL_OCCUPATION_PROCRUSTES"
         ),
-        "scf_accelerator": "NONE" if n_active <= 2 else "DAMPED_ORBITAL_PULAY",
+        "scf_accelerator": "NONE" if n_active <= 2 else "ORBITAL_PULAY_VARIATIONAL_LINE_SEARCH",
         "scf_accelerated_steps": accelerated_steps,
         "scf_last_orbital_residual": last_orbital_residual,
         "density_normalization_correction_charge": density_normalization_correction_charge,
