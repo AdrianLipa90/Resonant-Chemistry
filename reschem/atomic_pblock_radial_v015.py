@@ -159,6 +159,12 @@ def solve_neutral_pblock_radial_state(
         total = kinetic_energy + nuclear_energy + direct_energy + exchange_energy
         return total, kinetic_energy, nuclear_energy, direct_energy, exchange_energy, density
 
+    # Pulay extrapolation of the damped orbital fixed-point map, expressed
+    # in the overlap metric. Only the extended shell path uses it; the
+    # frozen period-2 trajectory is untouched.
+    history: list[tuple[dict, dict]] = []
+    accelerated_steps = 0
+    last_orbital_residual: float | None = None
     previous_energy: float | None = None
     last_energy_delta: float | None = None
     converged = False
@@ -172,6 +178,7 @@ def solve_neutral_pblock_radial_state(
             density += count * u * u
         direct_potential = _direct_potential(density, r)
         updated: dict[tuple[int, int, str], np.ndarray] = {}
+        residuals: dict[tuple[int, int, str], np.ndarray] = {}
 
         for ell in active_l:
             direct_matrix = _local_matrix(basis[ell], direct_potential, weights)
@@ -198,23 +205,77 @@ def solve_neutral_pblock_radial_state(
                         if float(current[:, column] @ overlap[ell] @ candidate[:, column]) < 0.0:
                             candidate[:, column] *= -1.0
                 else:
-                    # For n>=3 occupied shells, eigenvectors within the same
-                    # (l, spin) occupied subspace may rotate or exchange order
-                    # between SCF steps. Align the whole candidate subspace to
-                    # the current one in the overlap metric before damping.
-                    metric_overlap = current.T @ overlap[ell] @ candidate
-                    u_align, _, vh_align = np.linalg.svd(metric_overlap, full_matrices=False)
-                    rotation = vh_align.T @ u_align.T
-                    candidate = candidate @ rotation
+                    # A rotation is a gauge freedom only between equally
+                    # occupied orbitals. Mixing differently occupied shells
+                    # changes the density and is not an allowed alignment.
+                    for count in sorted({occupation[key] for key in targets}):
+                        columns = [i for i, key in enumerate(targets) if occupation[key] == count]
+                        old_block = current[:, columns]
+                        new_block = candidate[:, columns]
+                        metric_overlap = old_block.T @ overlap[ell] @ new_block
+                        u_align, _, vh_align = np.linalg.svd(metric_overlap, full_matrices=False)
+                        candidate[:, columns] = new_block @ (vh_align.T @ u_align.T)
+                    for column, key in enumerate(targets):
+                        residuals[key] = (candidate[:, column] - current[:, column]).copy()
                 mixed = _orthonormalize_columns((1.0 - mixing_effective) * current + mixing_effective * candidate, overlap[ell])
                 for column, key in enumerate(targets):
                     updated[key] = mixed[:, column]
+
+        if n_active >= 3:
+            last_orbital_residual = max(
+                math.sqrt(max(0.0, float(value @ overlap[key[1]] @ value)))
+                for key, value in residuals.items()
+            )
+            history.append(({key: value.copy() for key, value in updated.items()}, residuals))
+            history = history[-6:]
+            if len(history) >= 3:
+                size = len(history)
+                gram = np.empty((size, size), dtype=float)
+                for i, (_, ri) in enumerate(history):
+                    for j, (_, rj) in enumerate(history):
+                        gram[i, j] = sum(
+                            occupation[key] * float(ri[key] @ overlap[key[1]] @ rj[key])
+                            for key in ri
+                        )
+                scale = max(float(np.max(np.abs(gram))), np.finfo(float).tiny)
+                system = np.zeros((size + 1, size + 1), dtype=float)
+                system[:size, :size] = gram / scale + 1.0e-12 * np.eye(size)
+                system[:size, size] = 1.0
+                system[size, :size] = 1.0
+                rhs = np.zeros(size + 1, dtype=float)
+                rhs[size] = 1.0
+                try:
+                    coefficients = np.linalg.solve(system, rhs)[:size]
+                    if np.all(np.isfinite(coefficients)) and np.sum(np.abs(coefficients)) <= 50.0:
+                        extrapolated = {}
+                        for ell in active_l:
+                            for spin in ("alpha", "beta"):
+                                targets = sorted(key for key in occupation if key[1] == ell and key[2] == spin)
+                                if not targets:
+                                    continue
+                                block = np.column_stack([
+                                    sum(c * item[0][key] for c, item in zip(coefficients, history))
+                                    for key in targets
+                                ])
+                                block = _orthonormalize_columns(block, overlap[ell])
+                                for column, key in enumerate(targets):
+                                    extrapolated[key] = block[:, column]
+                        updated = extrapolated
+                        accelerated_steps += 1
+                    else:
+                        history = history[-1:]
+                except (np.linalg.LinAlgError, FloatingPointError):
+                    history = history[-1:]
 
         orbitals.update(updated)
         total, _, _, _, _, _ = energy_components()
         if previous_energy is not None:
             last_energy_delta = abs(total - previous_energy)
-            if last_energy_delta < float(tolerance_hartree):
+            orbital_fixed_point_ok = (
+                n_active <= 2 or
+                (last_orbital_residual is not None and last_orbital_residual <= math.sqrt(float(tolerance_hartree)))
+            )
+            if last_energy_delta < float(tolerance_hartree) and orbital_fixed_point_ok:
                 converged = True
                 break
         previous_energy = total
@@ -271,8 +332,11 @@ def solve_neutral_pblock_radial_state(
         "mixing": float(mixing_effective),
         "mixing_requested": mixing_requested,
         "occupied_subspace_alignment": (
-            "LEGACY_COLUMN_SIGN" if n_active <= 2 else "S_METRIC_ORTHOGONAL_PROCRUSTES"
+            "LEGACY_COLUMN_SIGN" if n_active <= 2 else "S_METRIC_EQUAL_OCCUPATION_PROCRUSTES"
         ),
+        "scf_accelerator": "NONE" if n_active <= 2 else "DAMPED_ORBITAL_PULAY",
+        "scf_accelerated_steps": accelerated_steps,
+        "scf_last_orbital_residual": last_orbital_residual,
         "density_normalization_correction_charge": density_normalization_correction_charge,
         "tolerance_hartree": float(tolerance_hartree),
         "max_iterations": int(max_iterations),
